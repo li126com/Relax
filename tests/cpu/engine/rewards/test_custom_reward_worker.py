@@ -178,7 +178,9 @@ class TestCustomRewardDispatch:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reward_kind", ["sync", "async"])
     async def test_custom_reward_receives_evaluation_when_supported(self, reward_kind: str):
-        args = _make_args(reward_num_workers=1)
+        args = _make_args(
+            custom_rm_path=f"{CUSTOM_REWARD_MODULE}.{reward_kind}_evaluation_reward", reward_num_workers=1
+        )
         samples = [_make_sample(index=index) for index in range(3)]
         if reward_kind == "sync":
             await _ready_workers(args)
@@ -283,7 +285,8 @@ class TestRewardExecutorConfiguration:
         assert RewardExecutor._instance._max_concurrency == 64
 
     @pytest.mark.asyncio
-    async def test_reward_max_concurrency_controls_sync_custom_reward(self, tmp_path):
+    @pytest.mark.parametrize(("num_workers", "expected_peak"), [(4, 2), (1, 1)])
+    async def test_reward_max_concurrency_controls_sync_custom_reward(self, tmp_path, num_workers, expected_peak):
         counter_path = tmp_path / "counter.txt"
         counter_path.write_text("0,0", encoding="utf-8")
         args = _make_args(
@@ -291,7 +294,7 @@ class TestRewardExecutorConfiguration:
             counter_path=str(counter_path),
             reward_delay=0.1,
             reward_max_concurrency=2,
-            reward_num_workers=4,
+            reward_num_workers=num_workers,
         )
         samples = [_make_sample(index=index) for index in range(8)]
 
@@ -301,7 +304,29 @@ class TestRewardExecutorConfiguration:
 
         current, maximum = (int(value) for value in counter_path.read_text(encoding="utf-8").split(","))
         assert current == 0
-        assert maximum == 2
+        assert maximum == expected_peak
+
+    @pytest.mark.asyncio
+    async def test_threaded_sync_reward_overlaps_calls_and_preserves_builtin_symbolic_scoring(self):
+        args = _make_args(
+            custom_rm_path=f"{CUSTOM_REWARD_MODULE}.sync_paired_reward",
+            reward_num_workers=1,
+            reward_worker_max_concurrency=2,
+            judge_timeout=RAY_TEST_TIMEOUT,
+        )
+        samples = [_make_sample(index=7), _make_sample(index=14)]
+        results = await _wait(
+            asyncio.gather(*(async_rm(args, sample) for sample in samples)),
+            timeout=RAY_WORKER_STARTUP_TIMEOUT,
+        )
+
+        assert [result["score"] for result in results] == [7, 14]
+        assert results[0]["pid"] == results[1]["pid"] != os.getpid()
+
+        # The built-in symbolic scorer installs a signal handler and needs the main thread.
+        # The distinct answer strings ensure its exact-match fallback cannot pass.
+        fraction = _make_sample(index=2, response=r"\frac{1}{2}", label="0.5")
+        assert await _wait(async_rm(args, fraction, ignore_custom=True), timeout=RAY_WORKER_STARTUP_TIMEOUT) == 1.0
 
     @pytest.mark.asyncio
     async def test_reward_max_concurrency_counts_complete_batch_as_one_invocation(self, tmp_path):

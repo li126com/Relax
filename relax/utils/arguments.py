@@ -2746,6 +2746,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--reward-worker-max-concurrency",
+                type=_positive_int,
+                default=1,
+                help=(
+                    "Maximum concurrent synchronous custom reward calls per worker process (default: 1). "
+                    "Set above 1 only for thread-safe functions to run calls on separate threads. "
+                    "Each worker runs built-in synchronous rewards serially."
+                ),
+            )
+            parser.add_argument(
                 "--reward-worker-startup-concurrency",
                 type=_nonnegative_int,
                 default=16,

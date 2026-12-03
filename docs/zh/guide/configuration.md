@@ -571,6 +571,7 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-rm-path` | str | None | 自定义 Reward 函数路径。单样本函数接收一个样本；batch/group 函数接收完整样本列表，并为每个样本返回一个结果。会绕过格式感知路由 |
 | `--reward-max-concurrency` | int | 64 | 每个调用方进程内同时执行的 Reward 调用数上限。一次自定义 batch/group 调用计为一个调用 |
 | `--reward-num-workers` | int | 16 | 每个同步判分池的 Ray Actor 数量。Ray 会尽量将它们分散到符合资源条件的节点。异步自定义 Reward 在调用进程内执行 |
+| `--reward-worker-max-concurrency` | int | 1 | 每个 worker 进程内可同时执行的同步自定义 Reward 调用数。线程安全的函数可设为大于 1 的值以启用多线程。函数若需独占进程内状态或必须在主线程执行，请使用 1 |
 | `--reward-worker-startup-concurrency` | int | 16 | 每个同步判分池每批最多启动的 Actor 数量。上一批全部就绪后才提交下一批，设为 0 会一次性提交整个池 |
 | `--reward-key` | str | None | Reward 函数返回 dict 时提取 reward 值的 key |
 | `--eval-reward-key` | str | None | 评估时的 reward key。None 时等于 `--reward-key` |
@@ -578,6 +579,10 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--rm-url` | str | None | 远程 Reward 模型服务 URL（用于 `--rm-type remote_rm`） |
 | `--custom-reward-post-process-path` | str | None | 自定义 reward 后处理函数路径。默认是 GRPO 的归一化处理 |
 | `--custom-convert-samples-to-train-data-path` | str | None | 自定义样本到训练数据的转换函数。签名：`def convert_samples_to_train_data(args, samples) -> dict` |
+
+如果同步自定义 Reward 主要在等待外部 Judge，并且支持多线程并发，可设置 `--reward-num-workers 96 --reward-worker-max-concurrency 2`。这样每个进程可用两个线程同时判分。要让一个调用方用满这 192 个位置，需将 `--reward-max-concurrency` 设为至少 192。
+
+如果启用多线程的作业还调用了内置同步 Reward，Relax 会按需为内置函数创建独立的进程池。池中每个 worker 一次执行一个调用。
 
 ---
 

@@ -571,6 +571,7 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--custom-rm-path` | str | None | Custom reward function path. A single-sample function receives one sample; a batched/group function receives the complete sample list and returns one result per sample. Bypasses format-aware routing |
 | `--reward-max-concurrency` | int | 64 | Maximum concurrent reward calls in each caller process. One custom batch/group invocation counts as one call |
 | `--reward-num-workers` | int | 16 | Number of Ray actors per synchronous reward pool. Ray spreads them across eligible nodes where possible. Async custom rewards run in the caller process |
+| `--reward-worker-max-concurrency` | int | 1 | Maximum simultaneous synchronous custom reward calls per worker process. Set above 1 to run thread-safe custom functions on separate threads. Functions that need exclusive access or the main thread require 1 |
 | `--reward-worker-startup-concurrency` | int | 16 | Maximum actors per startup batch in each synchronous reward pool. Each batch must be ready before the next is submitted. Set to 0 to submit the whole pool at once |
 | `--reward-key` | str | None | Key to extract reward value when reward function returns dict |
 | `--eval-reward-key` | str | None | Reward key for evaluation. When None, equals `--reward-key` |
@@ -578,6 +579,10 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--rm-url` | str | None | Remote reward model service URL (for `--rm-type remote_rm`) |
 | `--custom-reward-post-process-path` | str | None | Custom reward postprocessing function path. Default is GRPO normalization |
 | `--custom-convert-samples-to-train-data-path` | str | None | Custom function to convert samples to training data. Signature: `def convert_samples_to_train_data(args, samples) -> dict` |
+
+A thread-safe synchronous reward function that waits for an external judge can use `--reward-num-workers 96 --reward-worker-max-concurrency 2`. Each process can run two calls on separate threads. To let one caller use all 192 slots, set `--reward-max-concurrency` to at least 192.
+
+When a job enables worker threads and also calls built-in synchronous rewards, Relax creates a separate pool for the built-in functions on demand. Each worker in that pool runs one call at a time.
 
 ---
 

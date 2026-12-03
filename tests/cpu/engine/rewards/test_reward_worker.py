@@ -13,6 +13,7 @@ High-concurrency tests validate correctness and stability under parallel load.
 import asyncio
 import importlib.util
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -503,24 +504,18 @@ class TestHighConcurrency:
     @pytest.mark.asyncio
     async def test_worker_round_robin_distribution(self):
         """Verify requests are distributed across workers (round-robin)."""
-        args = _make_args(reward_max_concurrency=64, reward_num_workers=4)
-        executor = RewardExecutor.get_or_create(
-            max_concurrency=args.reward_max_concurrency,
-            num_workers=args.reward_num_workers,
+        args = _make_args(
+            custom_rm_path="tests.engine.rewards.custom_reward_fixtures.sync_pid_reward",
+            reward_num_workers=4,
         )
-        # Force worker initialization
-        await executor._ensure_workers()
-
-        initial_index = executor._worker_index
-        n = 20
-        samples = [_make_sample(response=f"\\boxed{{{i}}}", label=str(i)) for i in range(n)]
+        samples = [Sample(index=i) for i in range(20)]
         rewards = await asyncio.wait_for(
-            batched_async_rm(args, samples),
+            asyncio.gather(*(async_rm(args, sample) for sample in samples)),
             timeout=60,
         )
-        assert all(r == 1.0 for r in rewards)
-        # worker_index should have advanced by n (each request picks one worker)
-        assert executor._worker_index == initial_index + n
+        assert [reward["index"] for reward in rewards] == list(range(20))
+        calls_by_pid = Counter(reward["pid"] for reward in rewards)
+        assert sorted(calls_by_pid.values()) == [5, 5, 5, 5]
 
     @pytest.mark.asyncio
     async def test_worker_pool_requests_control_plane_affinity(self, monkeypatch):
