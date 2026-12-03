@@ -10,6 +10,7 @@ import aiohttp
 import ray
 
 from relax.core.node_group_affinity import with_control_plane_affinity
+from relax.utils.async_utils import finish_before_cancellation
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
 from relax.utils.types import Sample
@@ -242,6 +243,7 @@ class RewardExecutor:
         self._worker_name_prefix = worker_name_prefix
         self._semaphore: asyncio.Semaphore | None = None
         self._workers: list = []
+        self._starting_workers: dict[int, ray.actor.ActorHandle] = {}
         self._worker_init_lock = None
         self._worker_index = 0
         self._custom_reward_functions: dict[str, Callable[..., Any]] = {}
@@ -270,7 +272,7 @@ class RewardExecutor:
         if self._semaphore is None:
             self._semaphore = asyncio.Semaphore(self._max_concurrency)
 
-    async def _ensure_workers(self, args: Any = None):
+    async def _ensure_workers(self, args: Any = None) -> None:
         if self._workers:
             return
         if self._worker_init_lock is None:
@@ -278,20 +280,36 @@ class RewardExecutor:
         async with self._worker_init_lock:
             if self._workers:
                 return
-            self._workers = await asyncio.to_thread(
-                lambda: [
-                    RewardWorker.options(
-                        **with_control_plane_affinity(
-                            args,
-                            {
-                                "name": f"{self._worker_name_prefix}_{i}",
-                                "get_if_exists": True,
-                            },
-                        )
-                    ).remote()
-                    for i in range(self._num_workers)
-                ]
-            )
+            options = with_control_plane_affinity(args, {"scheduling_strategy": "SPREAD", "get_if_exists": True})
+
+            def submit_batch(start: int, stop: int) -> None:
+                for i in range(start, stop):
+                    if i not in self._starting_workers:
+                        # Named lookups return weak handles. Retain the original across startup failures.
+                        self._starting_workers[i] = RewardWorker.options(
+                            name=f"{self._worker_name_prefix}_{i}", **options
+                        ).remote()
+
+            startup_concurrency = getattr(args, "reward_worker_startup_concurrency", 16)
+            batch_size = startup_concurrency or max(self._num_workers, 1)
+            for start in range(0, self._num_workers, batch_size):
+                stop = min(start + batch_size, self._num_workers)
+                # Finish submission before a cancelled caller releases the init lock.
+                await finish_before_cancellation(asyncio.to_thread(submit_batch, start, stop), "reward-worker-submit")
+                if stop < self._num_workers:
+                    # Actor handles exist before their constructors run. Only a ready batch admits the next.
+                    results = await asyncio.gather(
+                        *(self._starting_workers[i].__ray_ready__.remote() for i in range(start, stop)),
+                        return_exceptions=True,
+                    )
+                    for i, result in enumerate(results, start):
+                        if isinstance(result, ray.exceptions.ActorDiedError):
+                            del self._starting_workers[i]
+                    for result in results:
+                        if isinstance(result, BaseException):
+                            raise result
+            self._workers = [self._starting_workers[i] for i in range(self._num_workers)]
+            self._starting_workers.clear()
             logger.info(
                 "RewardExecutor: created %d RewardWorker actors (max_concurrency=%d)",
                 self._num_workers,
@@ -327,6 +345,8 @@ class RewardExecutor:
         for worker in self._workers:
             ray.kill(worker)
         self._workers.clear()
+        # A partially built pool may contain named actors owned by another caller.
+        self._starting_workers.clear()
 
     @staticmethod
     def _cancel_worker_call(ref, *, custom_rm_path: str) -> None:

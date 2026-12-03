@@ -2730,14 +2730,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=64,
                 help=(
-                    "Maximum number of concurrent reward computations (per sample; "
-                    "group_rm=False scores by sample). This controls the global "
-                    "asyncio.Semaphore that limits how many reward tasks run at once. "
-                    "Reward counts by sample, so over_sampling=N groups x n_samples = N*ns "
-                    "samples per step flow through this gate. Each sample fans out to several "
-                    "LLM judges, so when raising this keep it within the upstream judge "
-                    "endpoint concurrency (see reward_config *.yaml max_concurrency). "
-                    "Default 64; set explicitly on the launch command when over-sampling."
+                    "Maximum concurrent reward calls per caller process. A custom batch or group counts as one "
+                    "call. When using an external judge, size this limit for the judge's concurrency."
                 ),
             )
             parser.add_argument(
@@ -2745,10 +2739,20 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=16,
                 help=(
-                    "Number of Ray RewardWorker actors for CPU-bound / thread-unsafe "
-                    "reward functions (e.g. deepscaler, math_verify). Each worker runs "
+                    "Number of Ray RewardWorker actors per pool for synchronous reward functions "
+                    "(e.g. deepscaler, math_verify). Ray spreads the actors across eligible nodes. Each worker runs "
                     "in a separate process to avoid blocking the async event loop and "
                     "to isolate thread-unsafe libraries. Default: 16."
+                ),
+            )
+            parser.add_argument(
+                "--reward-worker-startup-concurrency",
+                type=_nonnegative_int,
+                default=16,
+                help=(
+                    "Maximum number of synchronous reward actors to start in one batch per pool. "
+                    "Wait for a batch to become ready before submitting the next. "
+                    "Set to 0 to submit the entire pool at once."
                 ),
             )
             return parser

@@ -570,7 +570,8 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--rm-type-infer` | flag | False | Infer the reward type from the sample label via registered matchers when no explicit type is set; conflicts warn and the explicit type wins |
 | `--custom-rm-path` | str | None | Custom reward function path. A single-sample function receives one sample; a batched/group function receives the complete sample list and returns one result per sample. Bypasses format-aware routing |
 | `--reward-max-concurrency` | int | 64 | Maximum concurrent reward calls in each caller process. One custom batch/group invocation counts as one call |
-| `--reward-num-workers` | int | 16 | Number of Ray actors used to run synchronous rewards. Async custom rewards do not use these workers |
+| `--reward-num-workers` | int | 16 | Number of Ray actors per synchronous reward pool. Ray spreads them across eligible nodes where possible. Async custom rewards run in the caller process |
+| `--reward-worker-startup-concurrency` | int | 16 | Maximum actors per startup batch in each synchronous reward pool. Each batch must be ready before the next is submitted. Set to 0 to submit the whole pool at once |
 | `--reward-key` | str | None | Key to extract reward value when reward function returns dict |
 | `--eval-reward-key` | str | None | Reward key for evaluation. When None, equals `--reward-key` |
 | `--group-rm` | flag | False | Whether to compute reward for entire group |
