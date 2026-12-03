@@ -123,9 +123,9 @@ async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_er
         error_type = runtime.BackendContextLengthExceededError if context_error else httpx.HTTPStatusError
         with pytest.raises(error_type):
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="rejected"
             )
-        assert not backend._requests
+        assert set(backend._requests) == {"request"}
 
 
 @pytest.mark.asyncio

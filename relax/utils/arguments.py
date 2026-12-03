@@ -94,6 +94,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
+    return parsed
+
+
 def _step_or_epoch_interval(value: str) -> int | str:
     return "epoch" if value == "epoch" else int(value)
 
@@ -1703,6 +1710,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 default=False,
                 help="Enable agentic rollout mode. Automatically sets --rollout-function-path to the agentic rollout entry point.",
+            )
+            parser.add_argument(
+                "--agentic-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional generation attempts per uncommitted Agentic model segment after an "
+                    "ordinary SGLang router call_upstream_request_error. Each resample requires confirmation "
+                    "of the previous RID's cancellation. Defaults to 1. Set to 0 to disable resampling."
+                ),
             )
             parser.add_argument(
                 "--agent-command",

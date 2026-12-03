@@ -49,6 +49,7 @@ from relax.utils.http_utils import (
     is_router_no_available_workers,
     post,
     router_routing_policies,
+    router_uses_pd_disaggregation,
     router_worker_base_urls,
 )
 from relax.utils.logging_utils import get_logger
@@ -65,6 +66,7 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+_RESAMPLE_ABORT_TIMEOUT_S = 10.0
 
 
 # Compiler calibration messages used to measure the chat-template prefix. Their
@@ -208,6 +210,14 @@ class BackendGenerateResult:
 
 class BackendContextLengthExceededError(RuntimeError):
     """The generation backend rejected a request whose context is too long."""
+
+
+class BackendRequestConflictError(RuntimeError):
+    """An earlier generation still owns this backend request ID."""
+
+
+class BackendDuplicateRequestError(httpx.HTTPStatusError):
+    """SGLang rejected this submission because its physical RID was already in use."""
 
 
 class SGLangMessageCompiler:
@@ -552,11 +562,36 @@ def _is_context_length_error(error: httpx.HTTPStatusError) -> bool:
     return "maximum context length" in response_text or "Requested token count exceeds" in response_text
 
 
+def _is_duplicate_request(error: httpx.HTTPStatusError, wire_id: str) -> bool:
+    if error.response.status_code != 400:
+        return False
+    try:
+        body = error.response.json()
+    except ValueError:
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("message") == f"Duplicate request ID detected: {wire_id}"
+
+
+def _is_router_upstream_failure(error: httpx.HTTPStatusError) -> bool:
+    if error.response.status_code != 500:
+        return False
+    try:
+        body = error.response.json()
+    except ValueError:
+        return False
+    detail = body.get("error") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("code") == "call_upstream_request_error"
+
+
 @dataclass
 class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
+    abort_requested: bool = False
+    pending_dispatch: bool = False
+    require_abort_ack: bool = False
 
 
 class SGLangBackendAdapter:
@@ -569,7 +604,8 @@ class SGLangBackendAdapter:
         if score_centering_enabled(args):
             resolve_score_centering_vocab_size(args)
         self._session_lifecycle = args.agentic_session_lifecycle
-        self._requests: dict[str, _BackendAttempt] = {}
+        # None reserves a rejected logical ID while its replay cleanup finishes.
+        self._requests: dict[str, _BackendAttempt | None] = {}
         self._session_endpoints: dict[str, set[str]] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
@@ -606,9 +642,14 @@ class SGLangBackendAdapter:
         fail_fast_no_workers: bool = False,
         lora_path: str | None = None,
         engine_url: str | None = None,
+        can_resample: Callable[[], bool] | None = None,
     ) -> BackendGenerateResult:
         if (lora_path is None) != (engine_url is None):
             raise ValueError("managed generation requires both a version and an engine endpoint")
+        # Registration below is synchronous up to the first await. Keep the original
+        # owner until its send or abort has settled, including after a lost response.
+        if request_id in self._requests:
+            raise BackendRequestConflictError(f"Backend request ID is still in use: {request_id}")
         producer = replay_data_manager.register_producer(rollout_kinds(self._args))
         payload = {
             "input_ids": input_ids,
@@ -645,8 +686,20 @@ class SGLangBackendAdapter:
         started = time.monotonic()
         attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
         self._requests[request_id] = attempt
+        previous_failure: httpx.HTTPStatusError | None = None
+        upstream_failure: httpx.HTTPStatusError | None
+
+        def resample_allowed() -> bool:
+            return not attempt.abort_requested and (can_resample is None or can_resample())
 
         async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
+            nonlocal upstream_failure
+            # Opening a replay attempt can yield after registering the replacement.
+            if attempt.pending_dispatch:
+                if not resample_allowed():
+                    assert previous_failure is not None
+                    raise previous_failure
+                attempt.pending_dispatch = False
             # A lost response may already have produced tokens on a worker.
             kwargs["max_retries"] = 1
             try:
@@ -654,22 +707,86 @@ class SGLangBackendAdapter:
             except httpx.HTTPStatusError as error:
                 if is_router_no_available_workers(error):
                     # Pause can race replay cleanup. The router confirmed there is no worker to abort.
-                    self._requests.pop(request_id, None)
+                    self._requests[request_id] = None
+                    if previous_failure is not None:
+                        # The Session's no-worker recovery would restart the original RID.
+                        raise previous_failure from error
+                elif _is_duplicate_request(error, attempt.wire_id) and not router_uses_pd_disaggregation(self._args):
+                    # This submission owns no work on the worker. A concurrent pause
+                    # must not abort the earlier generation that actually owns the RID.
+                    self._requests[request_id] = None
+                    raise BackendDuplicateRequestError(
+                        f"SGLang rejected /generate: Duplicate request ID detected: {attempt.wire_id}",
+                        request=error.request,
+                        response=error.response,
+                    ) from error
+                elif _is_router_upstream_failure(error) and not router_uses_pd_disaggregation(self._args):
+                    upstream_failure = error
                 raise
 
+        max_resamples = getattr(self._args, "agentic_max_resamples", 1)
+        failed_rids: list[str] = []
         try:
-            output = await post_generation_request(
-                replay_data_manager,
-                self._managed_post if engine_url else post_to_router,
-                f"{engine_url or self._router_url}/generate",
-                payload,
-                headers=headers,
-                fail_fast_no_workers=fail_fast_no_workers,
-            )
+            while True:
+                upstream_failure = None
+                try:
+                    output = await post_generation_request(
+                        replay_data_manager,
+                        self._managed_post if engine_url else post_to_router,
+                        f"{engine_url or self._router_url}/generate",
+                        payload,
+                        headers=headers,
+                        fail_fast_no_workers=fail_fast_no_workers,
+                    )
+                    break
+                except httpx.HTTPStatusError as error:
+                    if error is not upstream_failure or not attempt.wire_id or not resample_allowed():
+                        raise
+                    # Replay cleanup preserves the original HTTP failure if its caller
+                    # is cancelled while abandoning the failed generation.
+                    caller = asyncio.current_task()
+                    if caller is not None and caller.cancelling():
+                        raise asyncio.CancelledError from error
+                    if len(failed_rids) >= max_resamples:
+                        raise
+                    # Keep the logical ID reserved until every registered worker ACKs.
+                    attempt.require_abort_ack = True
+                    try:
+                        await asyncio.wait_for(
+                            self._abort_attempt(request_id, attempt, retain_request=True), _RESAMPLE_ABORT_TIMEOUT_S
+                        )
+                    except Exception as cleanup_error:
+                        error.add_note(f"Cannot confirm cleanup of {attempt.wire_id}: {cleanup_error!r}")
+                        raise error from cleanup_error
+                    if self._requests.get(request_id) is not attempt or not resample_allowed():
+                        raise
+                    previous_failure = error
+
+                failed_rids.append(attempt.wire_id)
+                # SGLang aborts by prefix. A late abort must match none of the other attempts.
+                while True:
+                    options = producer.request_options(evaluation=evaluation, request_id=uuid.uuid4().hex)
+                    rid = options["rid"]
+                    if not any(rid.startswith(old) or old.startswith(rid) for old in failed_rids):
+                        break
+                logger.warning(
+                    "Resampling uncommitted generation %s (%d/%d): old RID=%s new RID=%s",
+                    request_id,
+                    len(failed_rids),
+                    max_resamples,
+                    attempt.wire_id,
+                    rid,
+                )
+                payload = {**payload, **options}
+                attempt.send_done.set()
+                attempt = _BackendAttempt(rid, set(), pending_dispatch=True, require_abort_ack=True)
+                self._requests[request_id] = attempt
         except httpx.HTTPStatusError as error:
             aborted = is_expected_sglang_499(error)
             if aborted or error.response.status_code == 400:
                 self._requests.pop(request_id, None)
+            if isinstance(error, BackendDuplicateRequestError):
+                raise
             if _is_context_length_error(error):
                 raise BackendContextLengthExceededError(error.response.text) from error
             if aborted:
@@ -683,6 +800,8 @@ class SGLangBackendAdapter:
             raise
         finally:
             attempt.send_done.set()
+            if self._requests.get(request_id) is None or attempt.pending_dispatch:
+                self._requests.pop(request_id, None)
         self._requests.pop(request_id, None)
         elapsed = time.monotonic() - started
         meta_info = dict(output["meta_info"])
@@ -735,6 +854,13 @@ class SGLangBackendAdapter:
         attempt = self._requests.get(request_id)
         if attempt is None:
             return
+        # Latch before discovery or worker I/O so recovery cannot launch a replacement.
+        attempt.abort_requested = True
+        if attempt.pending_dispatch:
+            return
+        await self._abort_attempt(request_id, attempt, retain_request=retain_request)
+
+    async def _abort_attempt(self, request_id: str, attempt: _BackendAttempt, *, retain_request: bool) -> None:
         targets = attempt.targets
         if not targets:
             targets.update(await self._worker_urls())
@@ -744,7 +870,16 @@ class SGLangBackendAdapter:
                 raise RuntimeError("Cannot confirm backend abort without any worker targets")
 
         async def abort(url: str, *, final: bool) -> None:
-            await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http)
+            if self._requests.get(request_id) is not attempt:
+                return
+            reply = await post(f"{url}/abort_request", {"rid": attempt.wire_id}, client=self._managed_http)
+            # Native SGLang returns an empty 200. Some workers return an explicit acknowledgment.
+            if (
+                attempt.require_abort_ack
+                and reply not in ("", {})
+                and not (isinstance(reply, dict) and reply.get("success") is True and not reply.get("error"))
+            ):
+                raise RuntimeError(f"SGLang worker {url} did not acknowledge the abort for {attempt.wire_id}")
             if final:
                 targets.discard(url)
 
