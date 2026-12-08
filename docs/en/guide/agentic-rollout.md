@@ -603,13 +603,15 @@ before the Session ends. The scorer must not depend on a live Session, temporary
 be offloaded. Return the final real reward; do not submit a background job yourself and return its ID or a placeholder
 score. The complete-list input and corresponding-list output contract for `group_rm` is unchanged.
 
-Relax uses a CPU reward pool separate from training scoring, then records metrics and dumps under the original eval
+Relax runs background scoring separately from training, then records metrics and dumps under the original eval
 iteration once the real scores arrive. Ordinary rule rewards, custom rewards without the declaration, managed
 `dapo-genrm`, and native image scoring keep their existing paths. Training rewards are also unaffected by this option.
 In ordinary RM mode, a reward already supplied by the Agent is reused without another scoring call.
 
-The eval pool for synchronous judges uses `--reward-num-workers` and `--reward-max-concurrency` independently of the
-training pool. Reserve CPU resources for the additional scoring processes.
+For a synchronous judge, `--reward-num-workers 192 --eval-reward-num-workers 8` gives training 192 workers and
+background eval its own pool of 8. If you omit `--eval-reward-num-workers`, both pools use the training worker count.
+The concurrency limit `--reward-max-concurrency` applies separately to each caller. The built-in HTTP judge `remote_rm`
+and asynchronous custom rewards run directly in the background judge process without creating this worker pool.
 
 Normal training completion waits for pending judges and records their results. Background scoring failures are logged
 and raised during this final drain. This is not a durable job queue that survives the training job: failures or forced

@@ -2784,6 +2784,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--eval-reward-num-workers",
+                type=_positive_int,
+                default=None,
+                help="Synchronous reward workers in the background eval pool. Defaults to --reward-num-workers.",
+            )
+            parser.add_argument(
                 "--reward-worker-max-concurrency",
                 type=_positive_int,
                 default=1,
