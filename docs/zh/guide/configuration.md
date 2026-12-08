@@ -571,7 +571,7 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 | `--custom-rm-path` | str | None | 自定义 Reward 函数路径。单样本函数接收一个样本；batch/group 函数接收完整样本列表，并为每个样本返回一个结果。会绕过格式感知路由 |
 | `--reward-max-concurrency` | int | 64 | 每个调用方进程内同时执行的 Reward 调用数上限。一次自定义 batch/group 调用计为一个调用 |
 | `--reward-num-workers` | int | 16 | 每个同步判分池的 Ray Actor 数量。Ray 会尽量将它们分散到符合资源条件的节点。异步自定义 Reward 在调用进程内执行 |
-| `--eval-reward-num-workers` | int | 沿用 `--reward-num-workers` | 后台评测执行同步 Reward 函数时，独立进程池中的 Ray Actor 数量，最小为 1。前台评测沿用常规 Reward 配置 |
+| `--async-eval-reward-num-workers` | int | 沿用 `--reward-num-workers` | 后台评测执行同步 Reward 函数时使用的 worker 数量，最小为 1。前台执行同步判分时复用训练池。与 `--disable-eval-async-judge` 同时显式设置时，Relax 会在启动时提示该数量不生效 |
 | `--reward-worker-max-concurrency` | int | 1 | 每个 worker 进程内可同时执行的同步自定义 Reward 调用数。线程安全的函数可设为大于 1 的值以启用多线程。函数若需独占进程内状态或必须在主线程执行，请使用 1 |
 | `--reward-worker-startup-concurrency` | int | 16 | 每个同步判分池每批最多启动的 Actor 数量。上一批全部就绪后才提交下一批，设为 0 会一次性提交整个池 |
 | `--reward-key` | str | None | Reward 函数返回 dict 时提取 reward 值的 key |

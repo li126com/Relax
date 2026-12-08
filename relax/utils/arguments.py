@@ -743,7 +743,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Carve a held-out eval split from --prompt-data instead of providing a separate "
                     "--eval-prompt-data. A value <1 is treated as a fraction of the train dataset "
-                    "(e.g. 0.05 → 5%); a value ≥1 is treated as an absolute sample count. "
+                    "(e.g. 0.05 → 5%%); a value ≥1 is treated as an absolute sample count. "
                     "Rows are randomly split once using --seed; held-out rows are excluded from every "
                     "training epoch. Mutually exclusive with --eval-prompt-data."
                 ),
@@ -2456,7 +2456,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Log statistics of the category of reward, such as why the reward function considers it as failed. "
-                    "Specify the key in the reward dict using this argument.",
+                    "Specify the key in the reward dict using this argument."
                 ),
             )
             parser.add_argument("--wandb-run-id", type=str, default=None)
@@ -2784,10 +2784,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
-                "--eval-reward-num-workers",
+                "--async-eval-reward-num-workers",
                 type=_positive_int,
+                metavar="N",
                 default=None,
-                help="Synchronous reward workers in the background eval pool. Defaults to --reward-num-workers.",
+                help=(
+                    "Number of worker processes for synchronous rewards scored in the background during eval. "
+                    "Custom rewards must declare reward_func.supports_async_eval = True. "
+                    "Inline synchronous rewards use the training pool. Defaults to --reward-num-workers."
+                ),
             )
             parser.add_argument(
                 "--reward-worker-max-concurrency",
@@ -3231,6 +3236,8 @@ def _s3_model_download_disabled() -> bool:
 
 def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     _reject_removed_slime_router_flags(sys.argv[1:])
+    if any(token.split("=", 1)[0] == "--eval-reward-num-workers" for token in sys.argv[1:]):
+        raise ValueError("--eval-reward-num-workers has been removed. Use --async-eval-reward-num-workers.")
     if any(token.split("=", 1)[0] == "--sft-objective" for token in sys.argv[1:]):
         raise ValueError("--sft-objective has been removed; select the training objective with --loss-type instead.")
 
@@ -4171,7 +4178,11 @@ def apply_custom_config_overrides(args) -> None:
         data = yaml.safe_load(f) or {}
     if "sft_objective" in data:
         raise ValueError("sft_objective has been removed; select the training objective with --loss-type instead.")
+    if "eval_reward_num_workers" in data:
+        raise ValueError("eval_reward_num_workers has been removed. Use async_eval_reward_num_workers in the YAML.")
     for k, v in data.items():
+        if k == "async_eval_reward_num_workers" and v is not None and (type(v) is not int or v < 1):
+            raise ValueError(f"{k} in --custom-config-path must be a positive integer or null, got {v!r}.")
         if hasattr(args, k):
             logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
         setattr(args, k, v)
@@ -5016,6 +5027,12 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if getattr(args, "async_eval_reward_num_workers", None) is not None and args.disable_eval_async_judge:
+        logger.warning(
+            "Ignoring --async-eval-reward-num-workers=%s because "
+            "--disable-eval-async-judge is set. Inline synchronous scoring uses --reward-num-workers.",
+            args.async_eval_reward_num_workers,
+        )
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 

@@ -608,10 +608,11 @@ iteration once the real scores arrive. Ordinary rule rewards, custom rewards wit
 `dapo-genrm`, and native image scoring keep their existing paths. Training rewards are also unaffected by this option.
 In ordinary RM mode, a reward already supplied by the Agent is reused without another scoring call.
 
-For a synchronous judge, `--reward-num-workers 192 --eval-reward-num-workers 8` gives training 192 workers and
-background eval its own pool of 8. If you omit `--eval-reward-num-workers`, both pools use the training worker count.
-The concurrency limit `--reward-max-concurrency` applies separately to each caller. The built-in HTTP judge `remote_rm`
-and asynchronous custom rewards run directly in the background judge process without creating this worker pool.
+For the synchronous `reward_func` above, `--reward-num-workers 192 --async-eval-reward-num-workers 8` gives training
+192 workers and background eval its own pool of 8. By default, the eval pool inherits the training worker count.
+Without `supports_async_eval = True`, the function scores eval samples inline using the training pool.
+The built-in HTTP judge `remote_rm` and asynchronous custom rewards run directly in the judge process during background
+eval. The concurrency limit `--reward-max-concurrency` applies separately to each caller.
 
 Normal training completion waits for pending judges and records their results. Background scoring failures are logged
 and raised during this final drain. This is not a durable job queue that survives the training job: failures or forced

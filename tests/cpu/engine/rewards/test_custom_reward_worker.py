@@ -394,7 +394,7 @@ class TestCustomRewardLoading:
 
         # A one-worker eval pool must keep scoring in the same PID across reloads,
         # even when the training pool is larger.
-        args = _make_args(reward_num_workers=2, eval_reward_num_workers=1, eval_reward_key=None)
+        args = _make_args(reward_num_workers=2, async_eval_reward_num_workers=1, eval_reward_key=None)
         judge = EvalJudgeWorker.remote(args)
         owner = object.__new__(RolloutManager.__ray_metadata__.modified_class)
         owner.args, owner._eval_judge = args, judge
