@@ -11,7 +11,7 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
+def adapter(monkeypatch, client: httpx.AsyncClient):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -24,9 +24,6 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
     backend._requests = {"request": attempt}
-    backend._session_endpoints = {}
-    backend._session_route_seals = set()
-    backend._session_lifecycle = lifecycle
 
     backend._managed_http = client
 
@@ -94,27 +91,6 @@ async def test_abort_empty_worker_discovery_keeps_request_owner(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lifecycle", [False, True])
-async def test_session_close_retains_managed_endpoint_until_abort_ack(monkeypatch, lifecycle):
-    calls = []
-
-    def handle(request):
-        calls.append((request.url.host, request.url.path))
-        return httpx.Response(200, json={})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client, lifecycle=lifecycle)
-        backend._requests["request"].targets.add("http://original-engine")
-        backend._session_endpoints["session"] = {"http://original-engine"}
-        assert await backend.close_session("session", timeout_s=1)
-        assert backend._requests["request"].targets == {"http://original-engine"}
-        await backend.abort_request("request")
-        assert not backend._requests and not backend._session_endpoints
-    assert ("original-engine", "/abort_request") in calls
-    assert all(host == "original-engine" for host, _ in calls)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("context_error", [False, True])
 async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_error):
     def handle(request):
@@ -171,7 +147,6 @@ async def test_terminal_abort_reaches_worker_while_generate_holds_only_connectio
             rollout_num_gpus=1,
             rollout_num_gpus_per_engine=1,
             use_distributed_post=False,
-            agentic_session_lifecycle=False,
             apply_chat_template_kwargs={},
             use_audio_in_video=False,
             advantage_estimator="grpo",
@@ -215,13 +190,13 @@ async def test_pd_cancel_diagnostics_preserve_error_and_wire_owner(
         backend = adapter(monkeypatch, client)
         with pytest.raises(httpx.HTTPStatusError) as caught:
             await backend.generate(
-                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
+                input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="pd-request"
             )
         assert caught.value.response.status_code == status
         assert caught.value.response.json() == body
         assert runtime._http_failure_metadata(caught.value) == expected
-        attempt = backend._requests["request"]
-        assert attempt.wire_id == "request"
+        attempt = backend._requests["pd-request"]
+        assert attempt.wire_id == "pd-request"
         assert attempt.send_done.is_set()
     diagnostics = [
         record.getMessage() for record in caplog.records if "Agentic HTTP generation failed" in record.getMessage()
